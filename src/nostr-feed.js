@@ -266,7 +266,6 @@
   function getStyles(theme) {
     const isDark = theme === "dark";
     const bg = isDark ? "#1a1a2e" : "#ffffff";
-    const cardBg = isDark ? "#16213e" : "#f8f9fa";
     const text = isDark ? "#e0e0e0" : "#1a1a1a";
     const textSecondary = isDark ? "#a0a0a0" : "#666666";
     const border = isDark ? "#2a2a4a" : "#e0e0e0";
@@ -414,11 +413,15 @@
     open: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>',
   };
 
+  // Capture script tag reference at parse time (document.currentScript
+  // is only valid during synchronous execution, not inside DOMContentLoaded).
+  const _selfScript = document.currentScript;
+
   // ── Main widget ──────────────────────────────────────────────────────
   function init() {
     // Find our own script tag
     const scriptTag =
-      document.currentScript ||
+      _selfScript ||
       document.querySelector('script[data-npubs]');
 
     if (!scriptTag) {
@@ -460,7 +463,11 @@
       scriptTag.parentNode.insertBefore(container, scriptTag);
     }
 
-    // Create Shadow DOM
+    // Create Shadow DOM (guard against double-init)
+    if (container.shadowRoot) {
+      console.warn("[nostr-feed-widget] Container already initialized, skipping.");
+      return;
+    }
     const shadow = container.attachShadow({ mode: "open" });
     const style = document.createElement("style");
     style.textContent = getStyles(theme);
@@ -474,6 +481,7 @@
     // State
     const profiles = new Map();
     const allNotes = [];
+    const seenIds = new Set();
     let oldestTimestamp = Infinity;
     let isLoading = false;
     const pool = new RelayPool();
@@ -512,17 +520,13 @@
         const noteEl = document.createElement("div");
         noteEl.className = "nfw-note";
 
-        const avatarHtml = avatarUrl
-          ? '<img class="nfw-avatar" src="' + escapeHtml(avatarUrl) + '" alt="" loading="lazy" onerror="this.style.display=\'none\'">'
-          : '<div class="nfw-avatar"></div>';
-
         const nip05Html = nip05
           ? '<div class="nfw-nip05">' + escapeHtml(nip05) + "</div>"
           : "";
 
         noteEl.innerHTML =
           '<div class="nfw-header">' +
-          avatarHtml +
+          '<div class="nfw-avatar"></div>' +
           '<div class="nfw-author-info">' +
           '<div class="nfw-display-name">' + escapeHtml(displayName) + "</div>" +
           nip05Html +
@@ -533,8 +537,20 @@
           '<div class="nfw-actions">' +
           '<a class="nfw-action" href="nostr:' + nevent + '" title="Reply">' + ICONS.reply + " Reply</a>" +
           '<a class="nfw-action" href="https://njump.me/' + nevent + '" target="_blank" rel="noopener noreferrer" title="Open in client">' + ICONS.open + " Open</a>" +
-          '<a class="nfw-action" href="nostr:' + nevent + '?action=zap" title="Zap">' + ICONS.zap + " Zap</a>" +
+          '<a class="nfw-action" href="https://njump.me/' + nevent + '?action=zap" target="_blank" rel="noopener noreferrer" title="Zap">' + ICONS.zap + " Zap</a>" +
           "</div>";
+
+        // Set avatar via JS (avoids inline onerror handler / CSP issues)
+        if (avatarUrl) {
+          const avatarEl = noteEl.querySelector(".nfw-avatar");
+          const img = document.createElement("img");
+          img.className = "nfw-avatar";
+          img.alt = "";
+          img.loading = "lazy";
+          img.src = avatarUrl;
+          img.addEventListener("error", function () { img.style.display = "none"; });
+          avatarEl.replaceWith(img);
+        }
 
         wrapper.appendChild(noteEl);
       }
@@ -560,35 +576,33 @@
         if (until) filter.until = until;
 
         const received = [];
-        const subId = pool.subscribe([filter], function (event) {
-          // Dedupe
-          if (!allNotes.some((n) => n.id === event.id) && !received.some((n) => n.id === event.id)) {
-            received.push(event);
-          }
-        }, function () {
+        const receivedIds = new Set();
+        let resolved = false;
+
+        function finish() {
+          if (resolved) return;
+          resolved = true;
           pool.close(subId);
           received.sort((a, b) => b.created_at - a.created_at);
           for (const n of received) {
-            allNotes.push(n);
-            if (n.created_at < oldestTimestamp) oldestTimestamp = n.created_at;
+            if (!seenIds.has(n.id)) {
+              seenIds.add(n.id);
+              allNotes.push(n);
+              if (n.created_at < oldestTimestamp) oldestTimestamp = n.created_at;
+            }
           }
           resolve(received);
-        });
+        }
+
+        const subId = pool.subscribe([filter], function (event) {
+          if (!seenIds.has(event.id) && !receivedIds.has(event.id)) {
+            receivedIds.add(event.id);
+            received.push(event);
+          }
+        }, finish);
 
         // Safety timeout in case EOSE never arrives from all relays
-        setTimeout(function () {
-          if (pool.subscriptions.has(subId)) {
-            pool.close(subId);
-            received.sort((a, b) => b.created_at - a.created_at);
-            for (const n of received) {
-              if (!allNotes.some((e) => e.id === n.id)) {
-                allNotes.push(n);
-                if (n.created_at < oldestTimestamp) oldestTimestamp = n.created_at;
-              }
-            }
-            resolve(received);
-          }
-        }, 10000);
+        setTimeout(finish, 10000);
       });
     }
 
@@ -596,12 +610,11 @@
       return new Promise((resolve) => {
         const filter = { authors: hexPubkeys, kinds: [0] };
         const latest = new Map();
-        const subId = pool.subscribe([filter], function (event) {
-          const existing = latest.get(event.pubkey);
-          if (!existing || event.created_at > existing.created_at) {
-            latest.set(event.pubkey, event);
-          }
-        }, function () {
+        let resolved = false;
+
+        function finish() {
+          if (resolved) return;
+          resolved = true;
           pool.close(subId);
           for (const [pubkey, event] of latest) {
             try {
@@ -609,19 +622,16 @@
             } catch (_) {}
           }
           resolve();
-        });
+        }
 
-        setTimeout(function () {
-          if (pool.subscriptions.has(subId)) {
-            pool.close(subId);
-            for (const [pubkey, event] of latest) {
-              try {
-                profiles.set(pubkey, JSON.parse(event.content));
-              } catch (_) {}
-            }
-            resolve();
+        const subId = pool.subscribe([filter], function (event) {
+          const existing = latest.get(event.pubkey);
+          if (!existing || event.created_at > existing.created_at) {
+            latest.set(event.pubkey, event);
           }
-        }, 8000);
+        }, finish);
+
+        setTimeout(finish, 8000);
       });
     }
 
@@ -629,6 +639,15 @@
       return new Promise((resolve) => {
         const filter = { authors: hexPubkeys, kinds: [10002] };
         const relays = new Set();
+        let resolved = false;
+
+        function finish() {
+          if (resolved) return;
+          resolved = true;
+          pool.close(subId);
+          resolve(relays);
+        }
+
         const subId = pool.subscribe([filter], function (event) {
           if (event.tags) {
             for (const tag of event.tags) {
@@ -640,17 +659,9 @@
               }
             }
           }
-        }, function () {
-          pool.close(subId);
-          resolve(relays);
-        });
+        }, finish);
 
-        setTimeout(function () {
-          if (pool.subscriptions.has(subId)) {
-            pool.close(subId);
-            resolve(relays);
-          }
-        }, 6000);
+        setTimeout(finish, 6000);
       });
     }
 
